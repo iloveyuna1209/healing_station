@@ -1,0 +1,90 @@
+@import "tailwindcss";
+
+@theme {
+  --color-bg-mist: #f4f1f8;
+  --color-surface-soft: #fbf9fd;
+  --color-surface-card: #ffffff;
+  --color-border-soft: #e5dfee;
+  --color-lavender: #9a8ac4;
+  --color-lavender-deep: #7c6ba8;
+  --color-lavender-pale: #e8e2f3;
+  --color-ink-primary: #463f57;
+  --color-ink-secondary: #847b96;
+  --color-berry: #d7b6c2;
+  --color-sage: #a5beb1;
+  --color-oak: #cbb7a3;
+  --color-dusty-blue: #9db3ca;
+  --color-butter: #e6dabb;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    height: 100dvh;
+    width: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    overscroll-behavior: none;
+    background-color: var(--color-bg-mist);
+    color: var(--color-ink-primary);
+    font-family:
+      'PingFang TC', 'Noto Sans TC', 'Hiragino Sans', -apple-system,
+      BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    -webkit-tap-highlight-color: transparent;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+}
+
+/* Hide scrollbars for sleek mobile-first carousel */
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+@keyframes float-slow {
+  0%,
+  100% {
+    transform: translateY(0px);
+  }
+  50% {
+    transform: translateY(-8px);
+  }
+}
+
+@keyframes breathe-orb {
+  0%,
+  100% {
+    transform: scale(1);
+    opacity: 0.92;
+  }
+  50% {
+    transform: scale(1.06);
+    opacity: 1;
+  }
+}
+
+@keyframes ripple-out {
+  0% {
+    transform: scale(0.6);
+    opacity: 0.65;
+  }
+  100% {
+    transform: scale(2.8);
+    opacity: 0;
+  }
+}
+
+.animate-float-slow {
+  animation: float-slow 4.2s ease-in-out infinite;
+}
+
+.animate-breathe-orb {
+  animation: breathe-orb 3.6s ease-in-out infinite;
+}
