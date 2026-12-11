@@ -5,34 +5,42 @@ import { IOSSwitchHapticOverlay } from '../../core/IOSSwitchHapticOverlay';
 import type { GameProps } from '../../core/types';
 
 /**
- * 2D Soft-Body Grid Node (for local squishy poke/squeeze deformation)
+ * 2D Viscoelastic Soft-Body Mesh Node with Plasticity (permanent deformation)
  */
 interface MeshNode {
-  u: number; // 0..1 normalized image UV
+  u: number;
   v: number;
-  restX: number; // -1..1 local space
-  restY: number;
-  x: number;
+  origX: number; // Pristine shape (-1..1), restored only on "重新裹上脆皮"
+  origY: number;
+  plasticX: number; // Permanent squished rest pose
+  plasticY: number;
+  x: number; // Live deformed position
   y: number;
   vx: number;
   vy: number;
 }
 
 /**
- * True Voronoi-clipped rigid shell plate
+ * Strictly RIGID Voronoi shell plate attached to the underlying deformable mesh
+ * only by its anchor center + local tangent rotation (never stretched!).
  */
-interface ShellPlate {
+interface RigidShellPlate {
   id: number;
-  cx: number; // -1..1 normalized local space
+  cx: number; // Anchor UV-local coord (-1..1) on the soft mesh
   cy: number;
-  poly: Array<{ x: number; y: number }>; // vertices in -1..1 local space
-  /** 0 = intact seamless shell, 1 = cracked & lifted, 2 = detached falling shard */
+  isEdge: boolean;
+  /** Immutable rigid polygon vertices relative to (cx, cy) in normalized local units */
+  rigidVerts: Array<{ dx: number; dy: number }>;
+  /** 0 = intact, 1 = cracked & rigid-floating, 2 = detached falling shard */
   state: 0 | 1 | 2;
-  /** Slight lift/tilt when cracked */
-  liftX: number;
-  liftY: number;
-  liftRot: number;
-  /** Falling physics when detached (screen coords) */
+  /** Cumulative local stress (drives edge lifting, misalignment & detachment) */
+  stress: number;
+  /** Rigid offset & tilt when cracked/lifted */
+  tiltRot: number;
+  zLift: number;
+  shiftX: number;
+  shiftY: number;
+  /** Falling rigid-body physics when detached (screen pixels) */
   fx: number;
   fy: number;
   vx: number;
@@ -40,7 +48,7 @@ interface ShellPlate {
   rot: number;
   vrot: number;
   alpha: number;
-  /** Internal spiderweb crack segments */
+  /** Rigid internal crack lines relative to (cx, cy) */
   subCracks: Array<{ x1: number; y1: number; x2: number; y2: number }>;
 }
 
@@ -59,10 +67,13 @@ interface Crumb {
 interface GlazeTheme {
   id: string;
   label: string;
+  /** Pale/crisp outer rigid shell */
   shellTop: string;
   shellMid: string;
   shellBevel: string;
-  crackGlow: string;
+  /** Rich, higher-saturation soft inner core for high contrast through widening cracks */
+  coreTint: string;
+  coreDeep: string;
   swatch: string;
 }
 
@@ -70,42 +81,46 @@ const GLAZE_THEMES: GlazeTheme[] = [
   {
     id: 'wax-cream',
     label: '奶霜脆蠟',
-    shellTop: '#FCF8F2',
-    shellMid: '#EFE5DA',
-    shellBevel: '#D5C6B7',
-    crackGlow: '#FFFFFF',
+    shellTop: '#FCF9F4',
+    shellMid: '#EFE6DC',
+    shellBevel: '#D4C5B6',
+    coreTint: 'rgba(214, 138, 164, 0.42)',
+    coreDeep: '#C67B98',
     swatch: '#F4ECE2',
   },
   {
     id: 'lavender',
     label: '薰衣草糖殼',
-    shellTop: '#E4DCF4',
-    shellMid: '#C7B8E4',
-    shellBevel: '#9C8BC2',
-    crackGlow: '#F8F4FF',
+    shellTop: '#EAE4F7',
+    shellMid: '#D0C3EA',
+    shellBevel: '#A492C9',
+    coreTint: 'rgba(148, 114, 214, 0.44)',
+    coreDeep: '#8464C4',
     swatch: '#C9BBE5',
   },
   {
     id: 'berry',
     label: '莓果脆皮',
-    shellTop: '#F1D9E2',
-    shellMid: '#DAB4C2',
-    shellBevel: '#B48899',
-    crackGlow: '#FFF5F8',
+    shellTop: '#F4DFE7',
+    shellMid: '#DFBCC9',
+    shellBevel: '#B78C9E',
+    coreTint: 'rgba(218, 108, 146, 0.46)',
+    coreDeep: '#C45E84',
     swatch: '#DDB8C6',
   },
   {
     id: 'cocoa',
     label: '焦糖可可',
-    shellTop: '#D9C4B4',
-    shellMid: '#B99C88',
-    shellBevel: '#8F715D',
-    crackGlow: '#F4E6DA',
+    shellTop: '#DFCBB9',
+    shellMid: '#BF9F89',
+    shellBevel: '#91715C',
+    coreTint: 'rgba(232, 174, 116, 0.44)',
+    coreDeep: '#C98A4F',
     swatch: '#BDA18D',
   },
 ];
 
-const GRID_N = 6; // 6x6 quads = 72 triangles -> silky 60fps local squish
+const GRID_N = 8; // 8x8 quads = 128 triangles for silky concave dents & bulging flanks
 
 function createSoftMesh(): MeshNode[] {
   const nodes: MeshNode[] = [];
@@ -118,8 +133,10 @@ function createSoftMesh(): MeshNode[] {
       nodes.push({
         u,
         v,
-        restX: rx,
-        restY: ry,
+        origX: rx,
+        origY: ry,
+        plasticX: rx,
+        plasticY: ry,
         x: rx,
         y: ry,
         vx: 0,
@@ -130,9 +147,6 @@ function createSoftMesh(): MeshNode[] {
   return nodes;
 }
 
-/**
- * Sutherland-Hodgman clip of a polygon against half-plane: (p - mid) · normal <= 0
- */
 function clipPolygonHalfPlane(
   poly: Array<{ x: number; y: number }>,
   mx: number,
@@ -162,25 +176,19 @@ function clipPolygonHalfPlane(
   return out;
 }
 
-/**
- * Generates a tightly packed Voronoi mosaic covering the rounded bear-bun silhouette.
- */
-function createVoronoiShell(): ShellPlate[] {
-  // Base organic bear-bun outer contour (24-gon)
+function createVoronoiShell(): RigidShellPlate[] {
+  // Organic plump bear-bun outer contour
   const contour: Array<{ x: number; y: number }> = [];
-  const steps = 28;
+  const steps = 30;
   for (let i = 0; i < steps; i++) {
     const a = (Math.PI * 2 * i) / steps;
-    // Slight plump bear-bun shape (wider lower cheeks, subtle ear bumps at top-left/right)
-    let rx = 0.86;
-    let ry = 0.76;
     const sinA = Math.sin(a);
     const cosA = Math.cos(a);
-    // Subtle top ear contours around -130° and -50°
+    const rx = 0.87;
+    let ry = 0.77;
     const earL = Math.exp(-Math.pow((a - Math.PI * 1.28) * 3.8, 2)) * 0.14;
     const earR = Math.exp(-Math.pow((a - Math.PI * 1.72) * 3.8, 2)) * 0.14;
     const rBoost = 1 + earL + earR;
-    // Slightly flatter bottom
     if (sinA > 0.3) ry *= 0.94;
     contour.push({
       x: cosA * rx * rBoost,
@@ -188,42 +196,47 @@ function createVoronoiShell(): ShellPlate[] {
     });
   }
 
-  // Generate 30 jittered Voronoi seeds inside the contour
-  const seeds: Array<{ x: number; y: number }> = [];
+  // 32 Voronoi seeds arranged organically
+  const seeds: Array<{ x: number; y: number; isEdge: boolean }> = [];
   const rings = [
-    { r: 0.0, n: 1 },
-    { r: 0.28, n: 6 },
-    { r: 0.54, n: 11 },
-    { r: 0.78, n: 12 },
+    { r: 0.0, n: 1, edge: false },
+    { r: 0.27, n: 6, edge: false },
+    { r: 0.53, n: 11, edge: false },
+    { r: 0.78, n: 14, edge: true },
   ];
   for (const ring of rings) {
     for (let i = 0; i < ring.n; i++) {
-      const a = (Math.PI * 2 * i) / ring.n + ring.r * 1.9 + (Math.random() - 0.5) * 0.25;
-      const rr = ring.r * (0.9 + Math.random() * 0.18);
+      const a =
+        (Math.PI * 2 * i) / ring.n +
+        ring.r * 1.85 +
+        (Math.random() - 0.5) * 0.26;
+      const rr = ring.r * (0.88 + Math.random() * 0.2);
       seeds.push({
         x: Math.cos(a) * rr * 0.86,
         y: Math.sin(a) * rr * 0.76 + 0.04,
+        isEdge: ring.edge,
       });
     }
   }
 
-  const plates: ShellPlate[] = [];
+  const plates: RigidShellPlate[] = [];
   for (let i = 0; i < seeds.length; i++) {
     const s = seeds[i];
     let cell = contour.map((p) => ({ ...p }));
     for (let j = 0; j < seeds.length; j++) {
       if (i === j) continue;
       const o = seeds[j];
-      const mx = (s.x + o.x) * 0.5;
-      const my = (s.y + o.y) * 0.5;
-      const nx = o.x - s.x;
-      const ny = o.y - s.y;
-      cell = clipPolygonHalfPlane(cell, mx, my, nx, ny);
+      cell = clipPolygonHalfPlane(
+        cell,
+        (s.x + o.x) * 0.5,
+        (s.y + o.y) * 0.5,
+        o.x - s.x,
+        o.y - s.y,
+      );
       if (cell.length < 3) break;
     }
     if (cell.length < 3) continue;
 
-    // Centroid
     let cx = 0;
     let cy = 0;
     for (const p of cell) {
@@ -233,14 +246,14 @@ function createVoronoiShell(): ShellPlate[] {
     cx /= cell.length;
     cy /= cell.length;
 
-    // Internal spiderweb cracks radiating from centroid to 2-3 edges
+    const rigidVerts = cell.map((p) => ({ dx: p.x - cx, dy: p.y - cy }));
     const subCracks = [0, 1, 2].map((k) => {
-      const target = cell[(k * 2) % cell.length];
+      const v = rigidVerts[(k * 2) % rigidVerts.length];
       return {
-        x1: cx + (Math.random() - 0.5) * 0.04,
-        y1: cy + (Math.random() - 0.5) * 0.04,
-        x2: target.x,
-        y2: target.y,
+        x1: (Math.random() - 0.5) * 0.03,
+        y1: (Math.random() - 0.5) * 0.03,
+        x2: v.dx * 0.94,
+        y2: v.dy * 0.94,
       };
     });
 
@@ -248,11 +261,14 @@ function createVoronoiShell(): ShellPlate[] {
       id: i,
       cx,
       cy,
-      poly: cell,
+      isEdge: s.isEdge,
+      rigidVerts,
       state: 0,
-      liftX: 0,
-      liftY: 0,
-      liftRot: 0,
+      stress: 0,
+      tiltRot: 0,
+      zLift: 0,
+      shiftX: 0,
+      shiftY: 0,
       fx: 0,
       fy: 0,
       vx: 0,
@@ -268,19 +284,15 @@ function createVoronoiShell(): ShellPlate[] {
 }
 
 /**
- * Sample bilinear deformation from the soft-body mesh at local coordinates (lx, ly in -1..1)
+ * Bilinear sample of deformed soft-body mesh at local coord (lx, ly in -1..1)
  */
-function sampleMeshPoint(
+function sampleMesh(
   nodes: MeshNode[],
   lx: number,
   ly: number,
-  cx: number,
-  cy: number,
-  halfW: number,
-  halfH: number,
 ): { x: number; y: number } {
-  const gx = Math.max(0, Math.min(GRID_N - 0.001, ((lx + 1) * 0.5) * GRID_N));
-  const gy = Math.max(0, Math.min(GRID_N - 0.001, ((ly + 1) * 0.5) * GRID_N));
+  const gx = Math.max(0, Math.min(GRID_N - 0.001, (lx + 1) * 0.5 * GRID_N));
+  const gy = Math.max(0, Math.min(GRID_N - 0.001, (ly + 1) * 0.5 * GRID_N));
   const c = Math.floor(gx);
   const r = Math.floor(gy);
   const tx = gx - c;
@@ -292,22 +304,55 @@ function sampleMeshPoint(
   const n01 = nodes[(r + 1) * stride + c];
   const n11 = nodes[(r + 1) * stride + c + 1];
 
-  const x =
-    (n00.x * (1 - tx) + n10.x * tx) * (1 - ty) +
-    (n01.x * (1 - tx) + n11.x * tx) * ty;
-  const y =
-    (n00.y * (1 - tx) + n10.y * tx) * (1 - ty) +
-    (n01.y * (1 - tx) + n11.y * tx) * ty;
-
   return {
-    x: cx + x * halfW,
-    y: cy + y * halfH,
+    x:
+      (n00.x * (1 - tx) + n10.x * tx) * (1 - ty) +
+      (n01.x * (1 - tx) + n11.x * tx) * ty,
+    y:
+      (n00.y * (1 - tx) + n10.y * tx) * (1 - ty) +
+      (n01.y * (1 - tx) + n11.y * tx) * ty,
   };
 }
 
 /**
- * Affine textured triangle renderer for organic squishy sprite deformation
+ * Sample anchor screen position, local surface rotation, and local mesh strain
+ * for rigidly attaching a shell shard without stretching its vertices.
  */
+function sampleRigidAnchor(
+  nodes: MeshNode[],
+  lx: number,
+  ly: number,
+  cx: number,
+  cy: number,
+  halfW: number,
+  halfH: number,
+): { x: number; y: number; rot: number; strain: number } {
+  const eps = 0.06;
+  const p0 = sampleMesh(nodes, lx, ly);
+  const px = sampleMesh(nodes, Math.min(0.99, lx + eps), ly);
+  const py = sampleMesh(nodes, lx, Math.min(0.99, ly + eps));
+
+  const vxX = ((px.x - p0.x) / eps) * halfW;
+  const vxY = ((px.y - p0.y) / eps) * halfH;
+  const vyX = ((py.x - p0.x) / eps) * halfW;
+  const vyY = ((py.y - p0.y) / eps) * halfH;
+
+  // Local rotation angle from Jacobian polar decomposition approximation
+  const rot = Math.atan2(vxY - vyX, vxX + vyY);
+
+  // Measure local stretch/compression strain relative to undeformed basis
+  const lenX = Math.hypot(vxX, vxY) / halfW;
+  const lenY = Math.hypot(vyX, vyY) / halfH;
+  const strain = Math.abs(lenX - 1) + Math.abs(lenY - 1);
+
+  return {
+    x: cx + p0.x * halfW,
+    y: cy + p0.y * halfH,
+    rot,
+    strain,
+  };
+}
+
 function drawTexturedTriangle(
   ctx: CanvasRenderingContext2D,
   img: HTMLImageElement,
@@ -327,14 +372,13 @@ function drawTexturedTriangle(
   const det = u0 * (v1 - v2) - v0 * (u1 - u2) + (u1 * v2 - u2 * v1);
   if (Math.abs(det) < 1e-5) return;
 
-  // Tiny centroid expansion (+0.6px) eliminates sub-pixel hairline seams between mesh triangles
   const mx = (x0 + x1 + x2) / 3;
   const my = (y0 + y1 + y2) / 3;
   const expand = (x: number, y: number) => {
     const dx = x - mx;
     const dy = y - my;
     const len = Math.hypot(dx, dy) || 1;
-    return [x + (dx / len) * 0.65, y + (dy / len) * 0.65];
+    return [x + (dx / len) * 0.7, y + (dy / len) * 0.7];
   };
   const [ex0, ey0] = expand(x0, y0);
   const [ex1, ey1] = expand(x1, y1);
@@ -387,6 +431,7 @@ export default function CrispySquishyGame({ audio, haptics }: GameProps) {
     pointerLocalY: 0,
     prevPointerLocalX: 0,
     prevPointerLocalY: 0,
+    kneadTotal: 0, // Cumulative kneading intensity (drives plasticity & edge lifting)
     lastCrackAt: 0,
     recoatAnim: 0,
   });
@@ -400,16 +445,22 @@ export default function CrispySquishyGame({ audio, haptics }: GameProps) {
     setIntactPct(Math.round((intactWeight / plates.length) * 100));
   }, []);
 
+  /** Restores pristine undeformed bear shape & coats a fresh seamless rigid shell */
   const handleRecoat = useCallback(() => {
     audio.unlock();
     audio.playOrbTap(3);
     haptics.trigger('medium');
-    simRef.current.plates = createVoronoiShell();
-    simRef.current.recoatAnim = 1;
-    // Gentle bounce impulse on mesh
-    for (const n of simRef.current.mesh) {
-      n.vy -= 1.4;
+
+    const sim = simRef.current;
+    for (const n of sim.mesh) {
+      n.plasticX = n.origX;
+      n.plasticY = n.origY;
+      n.vx = (n.origX - n.x) * 4;
+      n.vy = (n.origY - n.y) * 4;
     }
+    sim.plates = createVoronoiShell();
+    sim.kneadTotal = 0;
+    sim.recoatAnim = 1;
     setIntactPct(100);
   }, [audio, haptics]);
 
@@ -447,7 +498,7 @@ export default function CrispySquishyGame({ audio, haptics }: GameProps) {
     let lastTime = performance.now();
 
     const loop = (now: number) => {
-      const dt = Math.min((now - lastTime) / 1000, 0.04);
+      const dt = Math.min((now - lastTime) / 1000, 0.036);
       lastTime = now;
       const sim = simRef.current;
       const curTheme = themeRef.current;
@@ -456,106 +507,151 @@ export default function CrispySquishyGame({ audio, haptics }: GameProps) {
 
       const cx = width / 2;
       const cy = height / 2 - 14;
-      const baseR = Math.min(width, height) * 0.37;
+      const baseR = Math.min(width, height) * 0.36;
       const img = imgRef.current;
       const aspect = img ? img.width / img.height : 1.18;
       const halfW = baseR * 1.16;
       const halfH = halfW / aspect;
 
-      // 1. Update Soft-Body Mesh Spring Physics
       const mesh = sim.mesh;
       const stride = GRID_N + 1;
-      const stiffness = 135;
-      const damping = 7.8;
+
+      // ------------------------------------------------------------------
+      // 1. SOFT-BODY PHYSICS:
+      //    - Active Indentation + Volume-Preserving Outward Bulging (outer contour moves!)
+      //    - Two-hand pinch/fold feel
+      //    - Slow-Rising Viscoelastic Damping on release
+      //    - Permanent Plasticity baked into (plasticX, plasticY)
+      // ------------------------------------------------------------------
+      const slowStiff = sim.recoatAnim > 0.05 ? 65 : 16; // Slow-rising PU foam!
+      const slowDamp = sim.recoatAnim > 0.05 ? 7.0 : 6.4;
+
+      // Compute pinch axis from finger toward center (for two-hand squeeze/bulge)
+      const px = sim.pointerLocalX;
+      const py = sim.pointerLocalY;
+      const pLen = Math.hypot(px, py);
+      const axisX = pLen > 0.08 ? -px / pLen : 0;
+      const axisY = pLen > 0.08 ? -py / pLen : 1;
+      const perpX = -axisY;
+      const perpY = axisX;
+
+      const dragDx = sim.pointerLocalX - sim.prevPointerLocalX;
+      const dragDy = sim.pointerLocalY - sim.prevPointerLocalY;
 
       for (let i = 0; i < mesh.length; i++) {
         const n = mesh[i];
-        // Restoring force to rest pose
-        let fx = (n.restX - n.x) * stiffness;
-        let fy = (n.restY - n.y) * stiffness;
 
-        // Active finger squeeze / indent / volume-preserving bulge!
+        // Slow-rising restoring force toward the node's PLASTIC rest pose
+        let fx = (n.plasticX - n.x) * slowStiff;
+        let fy = (n.plasticY - n.y) * slowStiff;
+
         if (sim.isPointerDown) {
-          const dx = n.x - sim.pointerLocalX;
-          const dy = n.y - sim.pointerLocalY;
+          const dx = n.x - px;
+          const dy = n.y - py;
           const dist = Math.hypot(dx, dy) || 0.001;
 
-          if (dist < 0.72) {
-            // Pull directly under finger inward/downward, bulge outer ring outward
-            const falloff = Math.exp(-dist * dist * 5.2);
-            const dragDx = sim.pointerLocalX - sim.prevPointerLocalX;
-            const dragDy = sim.pointerLocalY - sim.prevPointerLocalY;
-
-            // Indent & knead drag
-            fx += (dragDx * 55 + (dx / dist) * 0.22 * (dist > 0.25 ? 1 : -1.1)) * falloff * 18;
-            fy += (dragDy * 55 + 0.34) * falloff * 18;
-          } else if (dist < 1.35) {
-            // Volume-preserving outward cheek bulge
-            const bulge = Math.exp(-Math.pow((dist - 0.92) * 3.2, 2)) * 24;
-            fx += (dx / dist) * bulge;
-            fy += (dy / dist) * bulge * 0.65;
+          // A) Direct concave indentation right under & around finger
+          if (dist < 0.85) {
+            const dentFalloff = Math.exp(-dist * dist * 4.2);
+            // Push deeply inward toward center + follow finger drag
+            fx += (axisX * 16 + dragDx * 115) * dentFalloff;
+            fy += (axisY * 16 + dragDy * 115) * dentFalloff;
           }
+
+          // B) Two-hand squeeze + Volume-Preserving Outward Bulge on BOTH perpendicular flanks!
+          const alongAxis = n.x * axisX + n.y * axisY;
+          const alongPerp = n.x * perpX + n.y * perpY;
+
+          // Compress along the squeeze axis (both front & back fold slightly inward)
+          const squeezeForce = -alongAxis * 6.8;
+          // Bulge strongly outward along the perpendicular flanks so outer contour swells!
+          const bulgeForce = alongPerp * 7.6;
+
+          fx += axisX * squeezeForce + perpX * bulgeForce;
+          fy += axisY * squeezeForce + perpY * bulgeForce;
         }
 
-        n.vx = (n.vx + fx * dt) * Math.exp(-damping * dt);
-        n.vy = (n.vy + fy * dt) * Math.exp(-damping * dt);
+        n.vx = (n.vx + fx * dt) * Math.exp(-slowDamp * dt);
+        n.vy = (n.vy + fy * dt) * Math.exp(-slowDamp * dt);
       }
 
-      // Neighbor spring coupling (smooth gel-like propagation across the whole squishy!)
-      const couple = 38 * dt;
+      // Soft gel structural coupling (preserves smooth organic curvature, prevents mesh inversion)
+      const structuralK = 42 * dt;
       for (let r = 0; r <= GRID_N; r++) {
         for (let c = 0; c <= GRID_N; c++) {
           const idx = r * stride + c;
           const a = mesh[idx];
           if (c < GRID_N) {
             const b = mesh[idx + 1];
-            const ex = (b.x - a.x) - (b.restX - a.restX);
-            const ey = (b.y - a.y) - (b.restY - a.restY);
-            a.vx += ex * couple;
-            a.vy += ey * couple;
-            b.vx -= ex * couple;
-            b.vy -= ey * couple;
+            const restDx = b.plasticX - a.plasticX;
+            const restDy = b.plasticY - a.plasticY;
+            const ex = b.x - a.x - restDx;
+            const ey = b.y - a.y - restDy;
+            a.vx += ex * structuralK;
+            a.vy += ey * structuralK;
+            b.vx -= ex * structuralK;
+            b.vy -= ey * structuralK;
           }
           if (r < GRID_N) {
             const b = mesh[idx + stride];
-            const ex = (b.x - a.x) - (b.restX - a.restX);
-            const ey = (b.y - a.y) - (b.restY - a.restY);
-            a.vx += ex * couple;
-            a.vy += ey * couple;
-            b.vx -= ex * couple;
-            b.vy -= ey * couple;
+            const restDx = b.plasticX - a.plasticX;
+            const restDy = b.plasticY - a.plasticY;
+            const ex = b.x - a.x - restDx;
+            const ey = b.y - a.y - restDy;
+            a.vx += ex * structuralK;
+            a.vy += ey * structuralK;
+            b.vx -= ex * structuralK;
+            b.vy -= ey * structuralK;
           }
         }
       }
 
+      // Integrate positions & accumulate permanent PLASTICITY while kneading
+      const plasticRate = sim.isPointerDown ? 0.55 * dt : 0;
       for (const n of mesh) {
         n.x += n.vx * dt;
         n.y += n.vy * dt;
+
+        // Clamp live deformation safely so triangles never fold inside out
+        n.x = Math.max(n.origX - 0.52, Math.min(n.origX + 0.52, n.x));
+        n.y = Math.max(n.origY - 0.52, Math.min(n.origY + 0.52, n.y));
+
+        if (plasticRate > 0) {
+          const dispX = n.x - n.plasticX;
+          const dispY = n.y - n.plasticY;
+          const disp = Math.hypot(dispX, dispY);
+          // Yield threshold: permanent plastic deformation accumulates when squeezed hard
+          if (disp > 0.035) {
+            n.plasticX += dispX * plasticRate;
+            n.plasticY += dispY * plasticRate;
+            // Keep permanent plasticity within organic lumpy limits
+            n.plasticX = Math.max(
+              n.origX - 0.34,
+              Math.min(n.origX + 0.34, n.plasticX),
+            );
+            n.plasticY = Math.max(
+              n.origY - 0.34,
+              Math.min(n.origY + 0.34, n.plasticY),
+            );
+          }
+        }
       }
-      sim.prevPointerLocalX += (sim.pointerLocalX - sim.prevPointerLocalX) * 0.35;
-      sim.prevPointerLocalY += (sim.pointerLocalY - sim.prevPointerLocalY) * 0.35;
+
+      if (sim.isPointerDown) {
+        sim.kneadTotal = Math.min(1, sim.kneadTotal + dt * 0.22);
+      }
+
+      sim.prevPointerLocalX += (sim.pointerLocalX - sim.prevPointerLocalX) * 0.3;
+      sim.prevPointerLocalY += (sim.pointerLocalY - sim.prevPointerLocalY) * 0.3;
 
       if (sim.recoatAnim > 0) {
-        sim.recoatAnim = Math.max(0, sim.recoatAnim - dt * 2.5);
+        sim.recoatAnim = Math.max(0, sim.recoatAnim - dt * 2.2);
       }
 
-      // 2. Floor ambient shadow
-      ctx.save();
-      ctx.fillStyle = 'rgba(116, 98, 158, 0.14)';
-      ctx.beginPath();
-      ctx.ellipse(
-        cx,
-        cy + halfH * 0.88,
-        halfW * 0.84,
-        halfH * 0.19,
-        0,
-        0,
-        Math.PI * 2,
-      );
-      ctx.fill();
-      ctx.restore();
-
-      // 3. Draw Deformed Soft-Body Squishy Bear (textured mesh!)
+      // ------------------------------------------------------------------
+      // 2. BOTTOM LAYER: HIGH-CONTRAST SATURATED SOFT PLASTIC CORE
+      //    Rendered on the 8x8 deformable mesh + soft 3D core saturation glow
+      // ------------------------------------------------------------------
       if (img) {
         const iw = img.width;
         const ih = img.height;
@@ -589,117 +685,198 @@ export default function CrispySquishyGame({ audio, haptics }: GameProps) {
             );
           }
         }
+
+        // Saturated glossy inner-filling shading (makes exposed cracks pop with rich contrast!)
+        const coreCenter = sampleMesh(mesh, 0, 0.05);
+        const ccx = cx + coreCenter.x * halfW;
+        const ccy = cy + coreCenter.y * halfH;
+        ctx.save();
+        ctx.globalCompositeOperation = 'source-atop';
+        const coreGrad = ctx.createRadialGradient(
+          ccx - halfW * 0.2,
+          ccy - halfH * 0.25,
+          halfW * 0.1,
+          ccx,
+          ccy,
+          halfW * 0.95,
+        );
+        coreGrad.addColorStop(0, 'rgba(255, 255, 255, 0.16)');
+        coreGrad.addColorStop(0.55, curTheme.coreTint);
+        coreGrad.addColorStop(1, curTheme.coreDeep);
+        ctx.fillStyle = coreGrad;
+        ctx.fillRect(0, 0, width, height);
+        ctx.restore();
       }
 
-      // 4. Draw Rigid Thick Voronoi Crispy Shell Plates bound to the deformed mesh!
-      const shellOpacity = 0.94 - sim.recoatAnim * 0.35;
+      // ------------------------------------------------------------------
+      // 3. FLOOR SHADOW BEHIND CORE (destination-over so core tint never bleeds into shadow)
+      // ------------------------------------------------------------------
+      const leftEdge = sampleMesh(mesh, -0.85, 0.2).x;
+      const rightEdge = sampleMesh(mesh, 0.85, 0.2).x;
+      const deformedSpanX = Math.max(0.6, (rightEdge - leftEdge) * 0.5);
+      ctx.save();
+      ctx.globalCompositeOperation = 'destination-over';
+      ctx.fillStyle = 'rgba(116, 98, 158, 0.14)';
+      ctx.beginPath();
+      ctx.ellipse(
+        cx,
+        cy + halfH * 0.89,
+        halfW * deformedSpanX * 0.92,
+        halfH * 0.18,
+        0,
+        0,
+        Math.PI * 2,
+      );
+      ctx.fill();
+      ctx.restore();
+
+      // ------------------------------------------------------------------
+      // 4. TOP LAYER: STRICTLY RIGID VORONOI SHELL PLATES
+      //    Each plate keeps immutable rigid geometry (no stretching!),
+      //    following its mesh anchor center + local rotation.
+      //    Mesh stretch naturally widens cracks; compression causes overlap & lift!
+      // ------------------------------------------------------------------
+      const activePlates: Array<{
+        plate: RigidShellPlate;
+        anchor: { x: number; y: number; rot: number; strain: number };
+      }> = [];
+
       for (const p of sim.plates) {
         if (p.state === 2) continue;
+        const anchor = sampleRigidAnchor(mesh, p.cx, p.cy, cx, cy, halfW, halfH);
 
-        const centerScreen = sampleMeshPoint(mesh, p.cx, p.cy, cx, cy, halfW, halfH);
-        const shrink = p.state === 1 ? 0.91 : 1.008; // Cracked plates pull apart slightly to reveal bear inside!
+        // Strain-driven organic cracking & progressive edge lifting!
+        if (anchor.strain > 0.22 && sim.isPointerDown) {
+          p.stress += anchor.strain * dt * 2.8;
+          if (p.state === 0 && p.stress > 0.28) {
+            p.state = 1;
+            p.tiltRot = (Math.random() - 0.5) * 0.16;
+            p.zLift = 1.5 + (p.isEdge ? 2.5 : 0.8);
+          } else if (p.state === 1) {
+            // Progressively lift & misalign edge plates as kneading increases
+            const targetLift =
+              (p.isEdge ? 6.5 : 3.2) * Math.min(1, p.stress + sim.kneadTotal * 0.7);
+            p.zLift += (targetLift - p.zLift) * 0.12;
+            p.shiftX += (p.cx * p.zLift * 1.15 - p.shiftX) * 0.1;
+            p.shiftY += (p.cy * p.zLift * 1.15 - p.shiftY) * 0.1;
 
-        const pts = p.poly.map((v) => {
-          const sp = sampleMeshPoint(mesh, v.x, v.y, cx, cy, halfW, halfH);
-          const dx = (sp.x - centerScreen.x) * shrink;
-          const dy = (sp.y - centerScreen.y) * shrink;
-          const cosR = Math.cos(p.liftRot);
-          const sinR = Math.sin(p.liftRot);
-          return {
-            x: centerScreen.x + p.liftX + dx * cosR - dy * sinR,
-            y: centerScreen.y + p.liftY + dx * sinR + dy * cosR,
-          };
-        });
+            // High cumulative stress on edge shards -> spontaneous pop-off!
+            if (p.isEdge && p.stress > 1.45 && sim.kneadTotal > 0.45) {
+              p.state = 2;
+              p.fx = anchor.x + p.shiftX;
+              p.fy = anchor.y + p.shiftY;
+              p.vx = p.cx * 210 + (Math.random() - 0.5) * 90;
+              p.vy = -100 - Math.random() * 110;
+              p.vrot = (Math.random() - 0.5) * 10;
+              p.alpha = 1;
+              continue;
+            }
+          }
+        }
+
+        activePlates.push({ plate: p, anchor });
+      }
+
+      // Sort by zLift so lifted/tilted plates visibly overlap lower plates!
+      activePlates.sort((a, b) => a.plate.zLift - b.plate.zLift);
+
+      const shellOpacity = 0.96 - sim.recoatAnim * 0.35;
+      for (const { plate: p, anchor } of activePlates) {
+        const totalRot = anchor.rot + p.tiltRot;
+        const drawX = anchor.x + p.shiftX;
+        const drawY = anchor.y + p.shiftY;
 
         ctx.save();
+        ctx.translate(drawX, drawY);
+        ctx.rotate(totalRot);
         ctx.globalAlpha = shellOpacity;
 
-        // 3D shell thickness bevel (visible especially when cracked & lifted)
-        const bevelOffset = p.state === 1 ? 4.5 : 2.2;
+        // Drop shadow onto core / underlying shards when lifted or cracked
+        if (p.state === 1 || p.zLift > 0.5) {
+          ctx.save();
+          ctx.beginPath();
+          p.rigidVerts.forEach((v, idx) => {
+            const vx = v.dx * halfW;
+            const vy = v.dy * halfH;
+            if (idx === 0) ctx.moveTo(vx + 2, vy + 4 + p.zLift * 0.8);
+            else ctx.lineTo(vx + 2, vy + 4 + p.zLift * 0.8);
+          });
+          ctx.closePath();
+          ctx.fillStyle = 'rgba(60, 40, 56, 0.24)';
+          ctx.fill();
+          ctx.restore();
+        }
+
+        // Rigid 3D wax thickness bevel edge
+        const bevelY = p.state === 1 ? 4.2 : 2.2;
         ctx.beginPath();
-        pts.forEach((pt, idx) => {
-          if (idx === 0) ctx.moveTo(pt.x, pt.y + bevelOffset);
-          else ctx.lineTo(pt.x, pt.y + bevelOffset);
+        p.rigidVerts.forEach((v, idx) => {
+          const vx = v.dx * halfW;
+          const vy = v.dy * halfH + bevelY;
+          if (idx === 0) ctx.moveTo(vx, vy);
+          else ctx.lineTo(vx, vy);
         });
         ctx.closePath();
         ctx.fillStyle = curTheme.shellBevel;
         ctx.fill();
 
-        // Main glossy opaque wax shell plate
+        // Main rigid glossy opaque wax plate (NEVER stretched!)
         ctx.beginPath();
-        pts.forEach((pt, idx) => {
-          if (idx === 0) ctx.moveTo(pt.x, pt.y);
-          else ctx.lineTo(pt.x, pt.y);
+        p.rigidVerts.forEach((v, idx) => {
+          const vx = v.dx * halfW;
+          const vy = v.dy * halfH;
+          if (idx === 0) ctx.moveTo(vx, vy);
+          else ctx.lineTo(vx, vy);
         });
         ctx.closePath();
 
         const pGrad = ctx.createLinearGradient(
-          cx - halfW * 0.6,
-          cy - halfH * 0.7,
-          cx + halfW * 0.6,
-          cy + halfH * 0.7,
+          -halfW * 0.24,
+          -halfH * 0.24,
+          halfW * 0.24,
+          halfH * 0.24,
         );
         pGrad.addColorStop(0, curTheme.shellTop);
-        pGrad.addColorStop(0.65, curTheme.shellMid);
+        pGrad.addColorStop(0.7, curTheme.shellMid);
         pGrad.addColorStop(1, curTheme.shellBevel);
         ctx.fillStyle = pGrad;
         ctx.fill();
 
         if (p.state === 1) {
-          // Crisp fractured edge highlight + dark fault shadow
-          ctx.strokeStyle = 'rgba(70, 56, 68, 0.34)';
-          ctx.lineWidth = 2.2;
+          // Sharp fractured rim
+          ctx.strokeStyle = 'rgba(72, 54, 68, 0.38)';
+          ctx.lineWidth = 1.6;
           ctx.stroke();
 
-          ctx.strokeStyle = curTheme.crackGlow;
-          ctx.lineWidth = 1.2;
+          ctx.strokeStyle = 'rgba(255, 255, 255, 0.88)';
+          ctx.lineWidth = 0.9;
           ctx.stroke();
 
-          // Internal spiderweb crack lines
+          // Internal spiderweb cracks (rigidly rotating with plate)
           ctx.beginPath();
           for (const sc of p.subCracks) {
-            const s1 = sampleMeshPoint(mesh, sc.x1, sc.y1, cx, cy, halfW, halfH);
-            const s2 = sampleMeshPoint(mesh, sc.x2, sc.y2, cx, cy, halfW, halfH);
-            ctx.moveTo(s1.x + p.liftX, s1.y + p.liftY);
-            ctx.lineTo(s2.x + p.liftX, s2.y + p.liftY);
+            ctx.moveTo(sc.x1 * halfW, sc.y1 * halfH);
+            ctx.lineTo(sc.x2 * halfW, sc.y2 * halfH);
           }
-          ctx.strokeStyle = 'rgba(70, 56, 68, 0.42)';
-          ctx.lineWidth = 1.5;
+          ctx.strokeStyle = 'rgba(72, 54, 68, 0.42)';
+          ctx.lineWidth = 1.3;
           ctx.stroke();
         } else {
-          // Hairline seamless wax sheen
-          ctx.strokeStyle = 'rgba(255, 255, 255, 0.22)';
-          ctx.lineWidth = 0.6;
+          // Subtle seamless wax border
+          ctx.strokeStyle = 'rgba(255, 255, 255, 0.25)';
+          ctx.lineWidth = 0.55;
           ctx.stroke();
         }
+
         ctx.restore();
       }
 
-      // Glossy top-left wax dome reflection while shell is mostly intact
-      const intactRatio =
-        sim.plates.filter((p) => p.state === 0).length / sim.plates.length;
-      if (intactRatio > 0.2) {
-        ctx.save();
-        ctx.globalAlpha = intactRatio * 0.55;
-        ctx.fillStyle = '#FFFFFF';
-        ctx.beginPath();
-        ctx.ellipse(
-          cx - halfW * 0.28,
-          cy - halfH * 0.34,
-          halfW * 0.22,
-          halfH * 0.1,
-          -0.42,
-          0,
-          Math.PI * 2,
-        );
-        ctx.fill();
-        ctx.restore();
-      }
-
-      // 5. Detached 3D-Beveled Shell Shards Popping & Tumbling Down
+      // ------------------------------------------------------------------
+      // 5. DETACHED FALLING RIGID SHARDS (3D beveled wax plates)
+      // ------------------------------------------------------------------
       for (const p of sim.plates) {
         if (p.state !== 2 || p.alpha <= 0.01) continue;
-        p.vy += 760 * dt;
+        p.vy += 780 * dt;
         p.fx += p.vx * dt;
         p.fy += p.vy * dt;
         p.rot += p.vrot * dt;
@@ -710,25 +887,23 @@ export default function CrispySquishyGame({ audio, haptics }: GameProps) {
         ctx.rotate(p.rot);
         ctx.globalAlpha = p.alpha;
 
-        // Thick 3D wax edge bevel
         ctx.beginPath();
-        p.poly.forEach((v, idx) => {
-          const px = (v.x - p.cx) * halfW * 0.92;
-          const py = (v.y - p.cy) * halfH * 0.92 + 4.5;
-          if (idx === 0) ctx.moveTo(px, py);
-          else ctx.lineTo(px, py);
+        p.rigidVerts.forEach((v, idx) => {
+          const vx = v.dx * halfW;
+          const vy = v.dy * halfH + 4.5;
+          if (idx === 0) ctx.moveTo(vx, vy);
+          else ctx.lineTo(vx, vy);
         });
         ctx.closePath();
         ctx.fillStyle = curTheme.shellBevel;
         ctx.fill();
 
-        // Top shard face
         ctx.beginPath();
-        p.poly.forEach((v, idx) => {
-          const px = (v.x - p.cx) * halfW * 0.92;
-          const py = (v.y - p.cy) * halfH * 0.92;
-          if (idx === 0) ctx.moveTo(px, py);
-          else ctx.lineTo(px, py);
+        p.rigidVerts.forEach((v, idx) => {
+          const vx = v.dx * halfW;
+          const vy = v.dy * halfH;
+          if (idx === 0) ctx.moveTo(vx, vy);
+          else ctx.lineTo(vx, vy);
         });
         ctx.closePath();
         ctx.fillStyle = curTheme.shellTop;
@@ -739,7 +914,9 @@ export default function CrispySquishyGame({ audio, haptics }: GameProps) {
         ctx.restore();
       }
 
-      // 6. Crisp Wax Crumbs
+      // ------------------------------------------------------------------
+      // 6. CRISP WAX CRUMBS
+      // ------------------------------------------------------------------
       for (let i = sim.crumbs.length - 1; i >= 0; i--) {
         const c = sim.crumbs[i];
         c.vy += 540 * dt;
@@ -780,7 +957,7 @@ export default function CrispySquishyGame({ audio, haptics }: GameProps) {
 
     const cx = rect.width / 2;
     const cy = rect.height / 2 - 14;
-    const baseR = Math.min(rect.width, rect.height) * 0.37;
+    const baseR = Math.min(rect.width, rect.height) * 0.36;
     const img = imgRef.current;
     const aspect = img ? img.width / img.height : 1.18;
     const halfW = baseR * 1.16;
@@ -796,47 +973,59 @@ export default function CrispySquishyGame({ audio, haptics }: GameProps) {
       sim.prevPointerLocalY = ly;
     }
 
-    if (Math.hypot(lx, ly) > 1.18) return;
+    if (Math.hypot(lx, ly) > 1.25) return;
 
-    // Immediate poke impulse into soft-body mesh!
+    // Immediate inward indentation + flanking bulge impulse on initial press!
     if (isInitialTap) {
+      const pLen = Math.hypot(lx, ly);
+      const ax = pLen > 0.08 ? -lx / pLen : 0;
+      const ay = pLen > 0.08 ? -ly / pLen : 1;
+      const px = -ay;
+      const py = ax;
+
       for (const n of sim.mesh) {
-        const dx = n.x - lx;
-        const dy = n.y - ly;
-        const d = Math.hypot(dx, dy) || 0.001;
-        if (d < 0.75) {
-          const push = (1 - d / 0.75) * 2.8;
-          n.vx += (dx / d) * push * 0.45;
-          n.vy += (dy / d) * push * 0.45 + push * 0.65;
+        const d = Math.hypot(n.x - lx, n.y - ly);
+        if (d < 0.78) {
+          const k = (1 - d / 0.78) * 2.4;
+          n.vx += ax * k;
+          n.vy += ay * k;
+        } else {
+          // Outward volume-preserving bulge impulse on sides
+          const alongPerp = n.x * px + n.y * py;
+          n.vx += px * alongPerp * 1.25;
+          n.vy += py * alongPerp * 1.25;
         }
       }
-      audio.playSquish(0.7);
+      audio.playSquish(0.75);
     }
 
     const now = performance.now();
-    if (!isInitialTap && now - sim.lastCrackAt < 68) return;
+    if (!isInitialTap && now - sim.lastCrackAt < 65) return;
 
     let crackedAny = false;
-    const hitRadius = isInitialTap ? 0.42 : 0.3;
+    const hitRadius = isInitialTap ? 0.44 : 0.32;
 
     for (const p of sim.plates) {
       if (p.state === 2) continue;
-      const d = Math.hypot(p.cx - lx, p.cy - ly);
+      // Check hit against current deformed anchor position
+      const pos = sampleMesh(sim.mesh, p.cx, p.cy);
+      const d = Math.hypot(pos.x - lx, pos.y - ly);
       if (d < hitRadius) {
+        p.stress += isInitialTap ? 0.65 : 0.38;
         if (p.state === 0) {
           p.state = 1;
-          p.liftX = (p.cx - lx) * 8 + (Math.random() - 0.5) * 4;
-          p.liftY = (p.cy - ly) * 8 - 2;
-          p.liftRot = (Math.random() - 0.5) * 0.14;
+          p.tiltRot = (Math.random() - 0.5) * 0.18;
+          p.zLift = 2.0 + (p.isEdge ? 2.6 : 0.8);
+          p.shiftX = (pos.x - lx) * 8;
+          p.shiftY = (pos.y - ly) * 8;
           crackedAny = true;
-        } else if (p.state === 1) {
+        } else if (p.state === 1 && p.stress > 1.15) {
           p.state = 2;
-          const sp = sampleMeshPoint(sim.mesh, p.cx, p.cy, cx, cy, halfW, halfH);
-          p.fx = sp.x;
-          p.fy = sp.y;
-          p.vx = (p.cx - lx) * 260 + (Math.random() - 0.5) * 140;
+          p.fx = cx + pos.x * halfW + p.shiftX;
+          p.fy = cy + pos.y * halfH + p.shiftY;
+          p.vx = (pos.x - lx) * 260 + (Math.random() - 0.5) * 140;
           p.vy = -120 - Math.random() * 140;
-          p.vrot = (Math.random() - 0.5) * 11;
+          p.vrot = (Math.random() - 0.5) * 12;
           p.alpha = 1;
           crackedAny = true;
         }
@@ -845,24 +1034,27 @@ export default function CrispySquishyGame({ audio, haptics }: GameProps) {
 
     if (crackedAny) {
       sim.lastCrackAt = now;
-      audio.playCrack(isInitialTap ? 1.08 : 0.82);
+      audio.playCrack(isInitialTap ? 1.1 : 0.82);
       haptics.trigger(isInitialTap ? 'medium' : 'light', 30);
       setCrackCount((c) => c + 1);
       updateProgress();
 
       for (let i = 0; i < 9; i++) {
         const a = Math.random() * Math.PI * 2;
-        const spd = 70 + Math.random() * 180;
+        const spd = 75 + Math.random() * 185;
         sim.crumbs.push({
           x,
           y,
           vx: Math.cos(a) * spd,
-          vy: Math.sin(a) * spd - 80,
+          vy: Math.sin(a) * spd - 85,
           size: 3 + Math.random() * 4,
           rot: Math.random() * Math.PI,
           vrot: (Math.random() - 0.5) * 12,
           alpha: 0.95,
-          color: i % 2 === 0 ? themeRef.current.shellTop : themeRef.current.shellBevel,
+          color:
+            i % 2 === 0
+              ? themeRef.current.shellTop
+              : themeRef.current.shellBevel,
         });
       }
     } else if (isInitialTap) {
@@ -877,7 +1069,7 @@ export default function CrispySquishyGame({ audio, haptics }: GameProps) {
         <span className="px-3.5 py-1 rounded-full bg-white/75 backdrop-blur-sm border border-[#E5DFEE] text-xs text-[#6B6180]">
           {intactPct > 0
             ? `脆皮外殼 ${intactPct}%`
-            : '外殼全碎！盡情揉捏軟糯內餡 ✨'}
+            : '外殼全碎！繼續揉捏感受慢回彈塑性 ✨'}
         </span>
         {crackCount > 0 && (
           <span className="px-2.5 py-1 rounded-full bg-[#F3E7EC] text-[11px] text-[#8E6877]">
