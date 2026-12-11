@@ -88,6 +88,10 @@ export class HapticsEngine {
     return this.enabled;
   }
 
+  isIOSDevice(): boolean {
+    return this.isIOS;
+  }
+
   getModeLabel(): string {
     if (this.supportsVibrate) return 'Web Vibrate';
     if (this.isIOS) return 'iOS Taptic';

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { assetUrl } from '../../core/assets';
+import { IOSSwitchHapticOverlay } from '../../core/IOSSwitchHapticOverlay';
 import type { GameProps } from '../../core/types';
 
 interface FlourParticle {
@@ -333,12 +334,10 @@ export default function MochiPoundingGame({ audio, haptics }: GameProps) {
         </span>
       </div>
 
-      {/* Interactive Canvas */}
-      <canvas
-        ref={canvasRef}
+      {/* Interactive Canvas Stage */}
+      <div
         onPointerDown={(e) => {
           audio.unlock();
-          e.currentTarget.setPointerCapture(e.pointerId);
           simRef.current.isDraggingMochi = true;
           simRef.current.dragStartY = e.clientY;
         }}
@@ -356,13 +355,10 @@ export default function MochiPoundingGame({ audio, haptics }: GameProps) {
           const dy = sim.dragStartY - e.clientY;
           sim.isDraggingMochi = false;
           if (dy > 26) {
-            // Released after stretching -> juicy rebound!
             sim.squashVel -= 5.2;
             audio.playSquish(0.65);
             haptics.trigger('light');
           } else {
-            // Normal tap -> Pound the mochi!
-            // Fire haptic synchronously inside the user gesture for iOS & Android PWA
             haptics.trigger('medium', 15);
             triggerPound();
           }
@@ -370,8 +366,14 @@ export default function MochiPoundingGame({ audio, haptics }: GameProps) {
         onPointerCancel={() => {
           simRef.current.isDraggingMochi = false;
         }}
-        className="flex-1 w-full touch-none cursor-pointer"
-      />
+        className="relative flex-1 w-full touch-none cursor-pointer"
+      >
+        <canvas ref={canvasRef} className="w-full h-full block pointer-events-none" />
+        <IOSSwitchHapticOverlay
+          enabled={haptics.isIOSDevice() && haptics.isEnabled()}
+          className="z-10"
+        />
+      </div>
 
       {/* Bottom Controls */}
       <div className="relative z-10 flex flex-col items-center gap-2.5 pb-3 px-4">

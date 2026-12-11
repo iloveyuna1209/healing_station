@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { AudioEngine } from '../core/audio';
 import type { HapticsEngine } from '../core/haptics';
+import { IOSSwitchHapticOverlay } from '../core/IOSSwitchHapticOverlay';
 
 interface OrbIntroProps {
   audio: AudioEngine;
@@ -318,6 +319,10 @@ export function OrbIntro({ audio, haptics, onComplete }: OrbIntroProps) {
         paddingBottom: 'max(env(safe-area-inset-bottom), 28px)',
       }}
     >
+      <IOSSwitchHapticOverlay
+        enabled={haptics.isIOSDevice() && haptics.isEnabled() && !bursting}
+        className="z-10"
+      />
       <canvas ref={canvasRef} className="absolute inset-0 pointer-events-none" />
 
       {/* Top whisper brand */}

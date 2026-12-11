@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { RotateCcw } from 'lucide-react';
 import { assetUrl } from '../../core/assets';
+import { IOSSwitchHapticOverlay } from '../../core/IOSSwitchHapticOverlay';
 import type { GameProps } from '../../core/types';
 
 interface GlazeShard {
@@ -514,12 +515,10 @@ export default function CrispySquishyGame({ audio, haptics }: GameProps) {
         )}
       </div>
 
-      {/* Interactive Canvas */}
-      <canvas
-        ref={canvasRef}
+      {/* Interactive Canvas Stage */}
+      <div
         onPointerDown={(e) => {
           audio.unlock();
-          e.currentTarget.setPointerCapture(e.pointerId);
           simRef.current.isPointerDown = true;
           interactAt(e.clientX, e.clientY, true);
         }}
@@ -529,7 +528,6 @@ export default function CrispySquishyGame({ audio, haptics }: GameProps) {
         }}
         onPointerUp={() => {
           if (simRef.current.isPointerDown) {
-            // Trigger synchronous release haptic so iOS Taptic Engine fires reliably on tap
             haptics.trigger('light', 25);
           }
           simRef.current.isPointerDown = false;
@@ -537,8 +535,14 @@ export default function CrispySquishyGame({ audio, haptics }: GameProps) {
         onPointerCancel={() => {
           simRef.current.isPointerDown = false;
         }}
-        className="flex-1 w-full touch-none cursor-pointer"
-      />
+        className="relative flex-1 w-full touch-none cursor-pointer"
+      >
+        <canvas ref={canvasRef} className="w-full h-full block pointer-events-none" />
+        <IOSSwitchHapticOverlay
+          enabled={haptics.isIOSDevice() && haptics.isEnabled()}
+          className="z-10"
+        />
+      </div>
 
       {/* Bottom Controls */}
       <div className="relative z-10 flex flex-col items-center gap-3 pb-3 px-4">
