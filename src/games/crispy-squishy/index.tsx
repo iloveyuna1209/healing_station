@@ -528,6 +528,10 @@ export default function CrispySquishyGame({ audio, haptics }: GameProps) {
           interactAt(e.clientX, e.clientY, false);
         }}
         onPointerUp={() => {
+          if (simRef.current.isPointerDown) {
+            // Trigger synchronous release haptic so iOS Taptic Engine fires reliably on tap
+            haptics.trigger('light', 25);
+          }
           simRef.current.isPointerDown = false;
         }}
         onPointerCancel={() => {

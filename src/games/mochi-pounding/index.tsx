@@ -124,8 +124,6 @@ export default function MochiPoundingGame({ audio, haptics }: GameProps) {
             sim.squashVel += 7.5 + elasticity * 2.5;
             sim.mortarVel += 110;
             audio.playMochiPound(elasticity);
-            haptics.trigger('medium', 20);
-
             // Spawn flour puff
             const rimY = mortarCenterY - mortarH * 0.25;
             for (let i = 0; i < 16; i++) {
@@ -364,6 +362,8 @@ export default function MochiPoundingGame({ audio, haptics }: GameProps) {
             haptics.trigger('light');
           } else {
             // Normal tap -> Pound the mochi!
+            // Fire haptic synchronously inside the user gesture for iOS & Android PWA
+            haptics.trigger('medium', 15);
             triggerPound();
           }
         }}

@@ -105,8 +105,12 @@ export function Lobby({
     const next = !prefs.hapticsEnabled;
     onUpdatePrefs({ hapticsEnabled: next });
     audio.playUiTap();
-    if (next) haptics.trigger('medium');
-    showToast(next ? '觸覺震動已開啟' : '觸覺震動已關閉');
+    if (next) haptics.trigger('medium', 0);
+    showToast(
+      next
+        ? `觸覺震動已開啟 (${haptics.getModeLabel()})`
+        : '觸覺震動已關閉',
+    );
   };
 
   return (
